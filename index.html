@@ -66,13 +66,34 @@ const $=id=>document.getElementById(id);
 const SUPPORTED=['0F1620','0F1860','0F1BD0','0F2510','0F2850'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let link=null,busy=false,timer=null,car={};
-const lines=[];
+const lines=['Sürüm 2'];
 function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
 function msg(s){$('msg').textContent=s||''}
 
 /* ---- Adaptör bağlantıları: write(text), close(), onData ---- */
-const UUID16=[0xfff0,0xffe0,0x18f0].map(x=>'0000'+x.toString(16).padStart(4,'0')+'-0000-1000-8000-00805f9b34fb');
-const SERVICES=[...UUID16,'e7810a71-73ae-499d-8c15-faa9aef0c3f2','6e400001-b5a3-f393-e0a9-e50e24dcca9e'];
+const u16=x=>'0000'+x.toString(16).padStart(4,'0')+'-0000-1000-8000-00805f9b34fb';
+const SERVICES=[...[0xfff0,0xffe0,0x18f0,0xffe5,0xff00,0xff10,0xff12,0xffb0,0xffd0,0xffd5,0xfee7,0xfee0,0xfe00,0xae00,0xae30,0xae3a,0xabf0,0xa002,0xdfb0,0xbee0].map(u16),
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2','6e400001-b5a3-f393-e0a9-e50e24dcca9e','49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  '0003cdd0-0000-1000-8000-00805f9b0131','6e40fff0-b5a3-f393-e0a9-e50e24dcca9e','00001101-0000-1000-8000-00805f9b34fb'];
+const low=x=>String(x).toLowerCase();
+const nm=u=>low(u).endsWith('-0000-1000-8000-00805f9b34fb')?low(u).slice(4,8):low(u).slice(0,8);
+async function findPorts(gatt){
+  const found=new Map();
+  try{for(const s of await gatt.getPrimaryServices())found.set(low(s.uuid),s)}catch(e){log('Servis listesi: '+e.message)}
+  if(!found.size)for(const u of SERVICES){if(!gatt.connected)throw Error('Adaptör bağlantıyı kesti');
+    try{found.set(u,await gatt.getPrimaryService(u))}catch{}}
+  const ports=[];
+  for(const [u,s] of found){
+    let cs=[];try{cs=await s.getCharacteristics()}catch(e){log('Servis '+nm(u)+': '+e.message)}
+    const P=c=>c.properties||{},rx=cs.filter(c=>P(c).notify||P(c).indicate),tx=cs.filter(c=>P(c).write||P(c).writeWithoutResponse);
+    log('Servis '+nm(u)+': '+(cs.map(c=>nm(c.uuid)+'['+['read','notify','indicate','write','writeWithoutResponse'].filter(k=>P(c)[k]).map(k=>k==='writeWithoutResponse'?'w':k[0].toUpperCase()).join('')+']').join(' ')||'boş'));
+    if(!SERVICES.includes(u))continue;
+    for(const r of rx)for(const w of [...tx].sort((a,b)=>(a===r)-(b===r)))ports.push({r,w,u});
+  }
+  ports.sort((a,b)=>SERVICES.indexOf(a.u)-SERVICES.indexOf(b.u));
+  if(!found.size)log('Bilinen hiçbir servis görünmedi');
+  return ports;
+}
 async function openBle(){
   const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SERVICES});
   log('Adaptör: '+(dev.name||'isimsiz'));
@@ -80,23 +101,26 @@ async function openBle(){
   const t={onData:null,onLost:null,close(){t.onLost=null;gatt.disconnect()}};
   dev.addEventListener('gattserverdisconnected',()=>t.onLost&&t.onLost());
   try{
-    let rx,tx;
-    for(const s of await gatt.getPrimaryServices()){
-      if(!SERVICES.includes(s.uuid))continue;
-      const cs=await s.getCharacteristics();
-      const n=cs.find(c=>c.properties.notify||c.properties.indicate);
-      const w=cs.find(c=>c!==n&&(c.properties.write||c.properties.writeWithoutResponse))||cs.find(c=>c.properties.write||c.properties.writeWithoutResponse);
-      if(n&&w){rx=n;tx=w;log('Servis '+s.uuid.slice(0,8));break}
+    const ports=await findPorts(gatt);
+    for(const {r,w,u} of ports.slice(0,12)){
+      let got='';const dec=new TextDecoder();
+      const h=e=>{const x=dec.decode(e.target.value,{stream:true});if(t.onData)t.onData(x);else got+=x};
+      const send=async s=>{const b=new TextEncoder().encode(s),p=w.properties;
+        for(let i=0;i<b.length;i+=20){const c=b.slice(i,i+20);
+          if(p.write&&w.writeValueWithResponse)await w.writeValueWithResponse(c);
+          else if(p.writeWithoutResponse&&w.writeValueWithoutResponse)await w.writeValueWithoutResponse(c);
+          else await w.writeValue(c)}};
+      const tag=nm(u)+' '+nm(r.uuid)+'/'+nm(w.uuid);
+      try{
+        r.addEventListener('characteristicvaluechanged',h);await r.startNotifications();
+        for(let k=0;k<2&&!got.includes('>');k++){await send('ATI\r');for(let i=0;i<20&&!got.includes('>');i++)await sleep(100)}
+      }catch(e){log('Kanal '+tag+': '+e.message)}
+      if(got.includes('>')){log('Kanal '+tag+' seçildi: '+got.replace(/[\r\n>]+/g,' ').trim());t.write=send;return t}
+      log('Kanal '+tag+': cevap yok');
+      r.removeEventListener('characteristicvaluechanged',h);try{await r.stopNotifications()}catch{}
+      if(!gatt.connected)throw Error('Adaptör bağlantıyı kesti. Çıkarıp tak, yeniden dene.');
     }
-    if(!rx)throw Error('Bu adaptör tanınmadı. Bluetooth LE destekli ELM327 adaptörü gerekiyor.');
-    const dec=new TextDecoder();
-    rx.addEventListener('characteristicvaluechanged',e=>t.onData&&t.onData(dec.decode(e.target.value)));
-    await rx.startNotifications();
-    t.write=async s=>{const b=new TextEncoder().encode(s);
-      for(let i=0;i<b.length;i+=20){const p=b.slice(i,i+20);
-        if(tx.properties.writeWithoutResponse&&tx.writeValueWithoutResponse)await tx.writeValueWithoutResponse(p);
-        else if(tx.writeValueWithResponse)await tx.writeValueWithResponse(p);else await tx.writeValue(p)}};
-    return t;
+    throw Error(ports.length?'Adaptör komutlara cevap vermedi. Raporu gönder.':'Adaptörün veri kanalı bulunamadı. Raporu gönder.');
   }catch(e){t.close();throw e}
 }
 async function openSerial(){
