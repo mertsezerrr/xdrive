@@ -66,7 +66,7 @@ const $=id=>document.getElementById(id);
 const SUPPORTED=['0F1620','0F1860','0F1BD0','0F2510','0F2850'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let link=null,busy=false,timer=null,car={};
-const lines=['Sürüm 2'];
+const lines=['Sürüm 3'];
 function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
 function msg(s){$('msg').textContent=s||''}
 
@@ -75,12 +75,12 @@ const u16=x=>'0000'+x.toString(16).padStart(4,'0')+'-0000-1000-8000-00805f9b34fb
 const SERVICES=[...[0xfff0,0xffe0,0x18f0,0xffe5,0xff00,0xff10,0xff12,0xffb0,0xffd0,0xffd5,0xfee7,0xfee0,0xfe00,0xae00,0xae30,0xae3a,0xabf0,0xa002,0xdfb0,0xbee0].map(u16),
   'e7810a71-73ae-499d-8c15-faa9aef0c3f2','6e400001-b5a3-f393-e0a9-e50e24dcca9e','49535343-fe7d-4ae5-8fa9-9fafd205e455',
   '0003cdd0-0000-1000-8000-00805f9b0131','6e40fff0-b5a3-f393-e0a9-e50e24dcca9e','00001101-0000-1000-8000-00805f9b34fb'];
-const low=x=>String(x).toLowerCase();
+const low=x=>{x=String(x).toLowerCase().replace(/^0x/,'');return /^[0-9a-f]{4}$/.test(x)?u16(parseInt(x,16)):/^[0-9a-f]{8}$/.test(x)?x+'-0000-1000-8000-00805f9b34fb':x};
 const nm=u=>low(u).endsWith('-0000-1000-8000-00805f9b34fb')?low(u).slice(4,8):low(u).slice(0,8);
 async function findPorts(gatt){
   const found=new Map();
   try{for(const s of await gatt.getPrimaryServices())found.set(low(s.uuid),s)}catch(e){log('Servis listesi: '+e.message)}
-  if(!found.size)for(const u of SERVICES){if(!gatt.connected)throw Error('Adaptör bağlantıyı kesti');
+  if(!found.size)for(const u of SERVICES){if(gatt.connected===false)throw Error('Adaptör bağlantıyı kesti');
     try{found.set(u,await gatt.getPrimaryService(u))}catch{}}
   const ports=[];
   for(const [u,s] of found){
@@ -117,8 +117,8 @@ async function openBle(){
       }catch(e){log('Kanal '+tag+': '+e.message)}
       if(got.includes('>')){log('Kanal '+tag+' seçildi: '+got.replace(/[\r\n>]+/g,' ').trim());t.write=send;return t}
       log('Kanal '+tag+': cevap yok');
-      r.removeEventListener('characteristicvaluechanged',h);try{await r.stopNotifications()}catch{}
-      if(!gatt.connected)throw Error('Adaptör bağlantıyı kesti. Çıkarıp tak, yeniden dene.');
+      try{r.removeEventListener('characteristicvaluechanged',h);await r.stopNotifications()}catch{}
+      if(gatt.connected===false)throw Error('Adaptör bağlantıyı kesti. Çıkarıp tak, yeniden dene.');
     }
     throw Error(ports.length?'Adaptör komutlara cevap vermedi. Raporu gönder.':'Adaptörün veri kanalı bulunamadı. Raporu gönder.');
   }catch(e){t.close();throw e}
@@ -137,7 +137,8 @@ async function openSerial(){
 function openDemo(){
   const S=Object.assign({id:'0F1860',lmv:1,speed:0,dtc:0,write:'ok'},window.SIM||{});window.SIM=S;
   const t={onData:null,onLost:null,close(){}};
-  t.write=async s=>{const c=s.trim().replace(/ /g,'');let a='OK';(S.sent=S.sent||[]).push(c);
+  t.write=async s=>{let c=s.trim().replace(/ /g,'');if(S.pad&&/^(29|19)/.test(c)&&c.length===16)c=c.slice(0,4+2*parseInt(c.substr(2,2),16));let a=S.nocra&&/^ATCRA/.test(s)?'?':'OK';(S.sent=S.sent||[]).push(c);
+    if(S.pad&&/^(29|19)/.test(s)){if(s.trim().length!==16)return setTimeout(()=>t.onData('NO DATA\r\r>'),12)}
     const L=S.lmv.toString(16).padStart(2,'0').toUpperCase();
     if(c==='ATI'||c==='ATZ')a='ELM327 v2.2 (deneme)';
     else if(c==='02010D')a=S.speed===null?'NO DATA':'7E803410D'+S.speed.toString(16).padStart(2,'0').toUpperCase()+'00000000';
@@ -169,10 +170,11 @@ async function must(cmd){const r=await elm(cmd);if(!/OK/.test(r))throw Error('Ad
 
 /* BMW D-CAN: 6F1 -> [hedef][uzunluk][veri], cevap 6xx -> F1 [uzunluk][veri].
    Bütün istek ve cevaplar tek CAN çerçevesine sığar. */
-let target=null;
+let target=null,pad=false;
+async function only(id){if(/OK/.test(await elm('ATCRA'+id)))return;await must('ATCF'+id);await must('ATCM7FF')}
 async function aim(t){if(target===t)return;target=null;
-  if(t==='obd'){await must('ATSH7DF');await must('ATCRA7E8')}
-  else{await must('ATSH6F1');await must('ATCRA6'+t)}target=t}
+  if(t==='obd'){await must('ATSH7DF');await only('7E8')}
+  else{await must('ATSH6F1');await only('6'+t)}target=t}
 function parse(raw,head){
   let out=null;
   for(const l of raw.split(/[\r\n]+/)){const h=l.replace(/\s/g,'').toUpperCase();
@@ -183,7 +185,8 @@ function parse(raw,head){
     out=d}
   return out}
 async function uds(ecu,hex){await aim(ecu);
-  return parse(await elm(ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex),'6'+ecu+'F1')}
+  let q=ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex;if(pad)q=q.padEnd(16,'0');
+  return parse(await elm(q),'6'+ecu+'F1')}
 async function ident(ecu){const r=await uds(ecu,'22F150');return r&&/^62F150.{6}$/.test(r)?r.slice(6):null}
 async function readLmv(){const r=await uds('29','22DBE1');return r==='62DBE100'?0:r==='62DBE101'?1:null}
 async function readSpeed(){await aim('obd');const r=parse(await elm('02010D'),'7E8');return r&&/^410D..$/.test(r)?parseInt(r.slice(4),16):null}
@@ -193,8 +196,8 @@ async function init(){
   target=null;
   try{await elm('ATZ',6000)}catch{await elm('ATI')}
   await sleep(300);
-  await must('ATE0');await must('ATL0');await must('ATS0');await must('ATH1');
-  await must('ATSP6');await elm('ATBI');await must('ATCAF0');await must('ATAT1');await must('ATST64');
+  await must('ATE0');await elm('ATL0');await elm('ATS0');await must('ATH1');
+  await must('ATSP6');await elm('ATBI');await must('ATCAF0');await elm('ATAT1');await elm('ATST64');
 }
 function show(){
   const ok=SUPPORTED.includes(car.dsc),known=car.lmv===0||car.lmv===1,still=car.speed===0;
@@ -209,7 +212,9 @@ function show(){
   $('hint').textContent=!car.dsc?'DSC cevap vermedi. Kontak açık mı?':!ok?'Bu DSC tipi listede yok. Düğmeler kilitli, raporu gönder.':!known?'Bu DSC xDrive durumunu bildirmedi. Düğmeler kilitli.':car.speed==null?'Hız okunamadığı için düğmeler kilitli.':!still?'Düğmeler araç dururken açılır.':'Araç duruyor, hazır.';
 }
 async function readAll(){
-  car={};car.dsc=await ident('29');car.vtg=await ident('19');
+  car={};car.dsc=await ident('29');
+  if(!car.dsc){pad=!pad;car.dsc=await ident('29');if(!car.dsc)pad=false}
+  car.vtg=await ident('19');
   car.lmv=SUPPORTED.includes(car.dsc)?await readLmv():null;
   car.dtc=await readDtc();car.speed=await readSpeed();
 }
