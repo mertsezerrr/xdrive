@@ -69,7 +69,7 @@ const DENENMEMIS=['0F1060'];
 const SUPPORTED=['0F1060','0F1620','0F1860','0F1BD0','0F2510','0F2850'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let link=null,busy=false,timer=null,car={};
-const lines=['Sürüm 4'];
+const lines=['Sürüm 6'];
 function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
 function msg(s){$('msg').textContent=s||''}
 
@@ -155,7 +155,9 @@ function openDemo(){
     else if(c==='290322F150')a=S.id?'629F1037F2278\r629F10662F150'+S.id:'NO DATA';
     else if(c==='190322F150')a='619F10662F1500F1480';
     else if(c==='1903224002')a=ans('19','62400209C4'+Q+'0F');
-    else if(c==='290322DBE1')a=S.nolmv?'629F1037F2231':'629F10462DBE1'+L;
+    else if(c==='290322DBE1'&&!(S.busy&&Date.now()<S.until))a=S.nolmv?'629F1037F2231':'629F10462DBE1'+L;
+    else if(S.busy&&c.startsWith('29')&&Date.now()<S.until)a='NO DATA';
+    else if(c==='290319020C'&&S.busy){a='629F1037F1978';S.until=Date.now()+1200}
     else if(c==='290319020C')a=ans('29',dt);
     else if(c==='190319020C')a='619F10359020C';
     else if(/^29042EDBE10[01]$/.test(c)){
@@ -199,11 +201,19 @@ function parse(raw,head){
   }
   return{out,more}}
 async function uds(ecu,hex){await aim(ecu);const head='6'+ecu+'F1',fit=q=>pad?q.padEnd(16,'0'):q;
-  let raw=await elm(fit(ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex)),p=parse(raw,head);
+  const q=fit(ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex),wr=!/^(22|19)/.test(hex);
+  let slow=false,raw,p;
+  try{
+    if(wr){slow=true;await elm('ATAT0');await elm('ATSTFF')}
+    raw=await elm(q);p=parse(raw,head);
+    /* 7F..78: beyin "bekle" dedi. Okuma bir kez uzun beklemeyle yinelenir, yazma ASLA yinelenmez. */
+    if(!wr&&!p.out&&!p.more&&/F1037F..78/.test(raw.replace(/\s/g,''))){await sleep(1500);slow=true;await elm('ATAT0');await elm('ATSTFF');raw=await elm(q);p=parse(raw,head)}
   if(p.more){raw+='\r'+await elm(fit(ecu+'300000'));p=parse(raw,head)}
+    if(!p.out&&slow&&!wr)await sleep(1500);
+  }finally{if(slow&&link){await elm('ATAT1');await elm('ATST64')}}
   return p.out}
 async function ident(ecu){const r=await uds(ecu,'22F150');return r&&/^62F150.{6}$/.test(r)?r.slice(6):null}
-async function readLmv(){const r=await uds('29','22DBE1');return r==='62DBE100'?0:r==='62DBE101'?1:null}
+async function readLmv(){for(let i=0;i<3;i++){const r=await uds('29','22DBE1');if(r==='62DBE100')return 0;if(r==='62DBE101')return 1;if(r&&/^7F22/.test(r))return null;await sleep(700)}return null}
 async function readClutch(){const r=await uds('19','224002');return r&&/^624002.{8}$/.test(r)?r.slice(10,12):null}
 async function readRpm(){await aim('obd');const r=parse(await elm('02010C'),'7E8').out;return r&&/^410C.{4}$/.test(r)&&r!=='410CFFFF'?parseInt(r.slice(4),16)/4:null}
 async function readSpeed(){await aim('obd');const r=parse(await elm('02010D'),'7E8').out;return r&&/^410D..$/.test(r)?parseInt(r.slice(4),16):null}
@@ -229,8 +239,9 @@ function why(){
   if(!car.rpm)return"Motor kapalı. Kapatmak için araç P'de dururken motoru çalıştır.";
   if(car.clutch!=='20')return'Transfer kutusu hazır görünmüyor, KAPAT kilitli. Raporu gönder.';
   return''}
-let armed=0;
+let armed=0,quiet=false;
 function show(){
+  const lock=busy&&!quiet;
   const w=why(),off=car.lmv===0,open=OPEN.includes(car.clutch);
   $('state').textContent=car.lmv===1?'AÇIK (4 çeker)':off&&open?'KAPALI (arkadan itiş)':off?'KAPALI komutu verili':'Bilinmiyor';
   $('dsc').textContent=car.dsc?car.dsc+(DENENMEMIS.includes(car.dsc)?' (ilk deneme)':SUPPORTED.includes(car.dsc)?' (listede)':' (listede yok)'):'cevap yok';
@@ -239,10 +250,10 @@ function show(){
   $('rpm').textContent=car.rpm==null?'okunamadı':Math.round(car.rpm);
   $('speed').textContent=car.speed==null?'okunamadı':car.speed+' km/s';
   $('dtc').textContent=car.dtc?car.dtc.length:'okunamadı';
-  $('off').disabled=busy||!!w||car.lmv!==1;$('on').disabled=busy||!!w||!off;
+  $('off').disabled=lock||!!w||car.lmv!==1;$('on').disabled=lock||!!w||!off;
   if($('off').disabled)armed=0;
   $('off').textContent=armed?"P'de ve el freni çekili mi? Tekrar bas":'xDrive KAPAT';
-  $('read').disabled=$('bye').disabled=busy;
+  $('read').disabled=$('bye').disabled=lock;
   $('hint').textContent=w||(off&&!open?'DSC kapalı diyor ama kavrama açık görünmüyor.':'Araç duruyor, hazır.');
 }
 async function readState(){car.lmv=SUPPORTED.includes(car.dsc)?await readLmv():null;car.clutch=await readClutch()}
@@ -254,19 +265,21 @@ async function readAll(){
   car.rpm=await readRpm();car.speed=await readSpeed();
   log('ÖZET dsc='+car.dsc+' lmv='+car.lmv+' kavrama='+car.clutch+' devir='+car.rpm+' hız='+car.speed);
 }
-async function run(fn,failText){
-  if(busy||!link)return;busy=true;show();
-  try{await fn()}catch(e){log('HATA '+e.message);car.lmv=null;car.speed=null;target=null;msg((failText||'')+e.message);if(e.dead){busy=false;return disconnect('Adaptör cevap vermiyor. Durum bilinmiyor, yeniden bağlan.')}}
-  busy=false;if(link)show();
+async function run(fn,failText,bg){
+  if(busy&&quiet&&!bg){quiet=false;show();while(busy&&link)await sleep(50)}
+  if(busy||!link)return;busy=true;quiet=!!bg;show();
+  try{await fn()}catch(e){log('HATA '+e.message);car.lmv=null;car.speed=null;target=null;msg((failText||'')+e.message);if(e.dead){busy=quiet=false;return disconnect('Adaptör cevap vermiyor. Durum bilinmiyor, yeniden bağlan.')}}
+  busy=quiet=false;if(link)show();
 }
 async function set(want){
   msg('Gönderiliyor...');
   const id=await ident('29');
   if(!id||id!==car.dsc||!SUPPORTED.includes(id)){car.lmv=null;return msg('DSC doğrulanamadı, komut gönderilmedi.')}
   const before=await readDtc();await readState();car.rpm=await readRpm();car.speed=await readSpeed();
-  const w=why();if(w||car.lmv===want)return msg(w?'Komut gönderilmedi. '+w:'Zaten istenen durumda.');
+  const w=why();if(w||car.lmv===want)log('Komut GÖNDERİLMEDİ: '+(w||'zaten istenen durumda'));
+  if(w||car.lmv===want)return msg(w?'Komut gönderilmedi. '+w:'Zaten istenen durumda.');
   car.lmv=null;
-  const r=await uds('29','2EDBE10'+want),end=Date.now()+5000;
+  const r=await uds('29','2EDBE10'+want),end=Date.now()+8000;
   if(!(r&&r.startsWith('7F')))do{await sleep(300);await readState()}while(Date.now()<end&&!(car.lmv===want&&(want?car.clutch==='20':OPEN.includes(car.clutch))));
   else await readState();
   await sleep(1000);
@@ -281,7 +294,7 @@ async function set(want){
 }
 async function poll(){
   if(!link||busy||armed||document.hidden||!SUPPORTED.includes(car.dsc))return;
-  await run(async()=>{car.speed=await readSpeed();if(car.speed!==0)return;const l=car.lmv;await readState();car.rpm=await readRpm();if(l!=null&&car.lmv!==l)msg(car.lmv===1?'xDrive yeniden açık.':'Durum değişti, kontrol et.')});
+  await run(async()=>{car.speed=await readSpeed();if(car.speed!==0)return;const l=car.lmv;await readState();car.rpm=await readRpm();if(l!=null&&car.lmv!==l)msg(car.lmv===1?'xDrive yeniden açık.':'Durum değişti, kontrol et.')},'',true);
 }
 async function connect(open,demo){
   if(link||busy)return;msg('Bağlanıyor...');
