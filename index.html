@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>xDrive Anahtarı</title>
+<style>
+:root{--bg:#f3f4f2;--card:#fff;--ink:#17201d;--mute:#5a6662;--line:#d5dad7;--on:#0b6b4f;--off:#a63d00;--warn:#fff1dc;--warnink:#6b3b00}
+@media(prefers-color-scheme:dark){:root{--bg:#111614;--card:#1b2220;--ink:#eef2f0;--mute:#a3afaa;--line:#36413d;--on:#1f8d6a;--off:#c2551a;--warn:#3b2a12;--warnink:#ffd9a3}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:20px 16px 40px}
+h1{font-size:22px;margin:0 0 14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px}
+#state{font-size:32px;font-weight:700;line-height:1.15;margin:2px 0 6px}
+.label,.small{color:var(--mute);font-size:15px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:8px 14px;margin:0}
+dt{color:var(--mute)}dd{margin:0;text-align:right;font-weight:600;overflow-wrap:anywhere}
+button{font:inherit;font-weight:650;width:100%;min-height:54px;border-radius:12px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:10px;margin-top:10px;cursor:pointer}
+button:disabled{opacity:.42;cursor:not-allowed}
+button:focus-visible,summary:focus-visible{outline:3px solid #3b82f6;outline-offset:2px}
+.off{background:var(--off);border-color:var(--off);color:#fff;min-height:68px;font-size:20px}
+.on{background:var(--on);border-color:var(--on);color:#fff;min-height:68px;font-size:20px}
+.warn{background:var(--warn);color:var(--warnink);border-radius:12px;padding:12px 14px;margin-bottom:14px}
+#msg{min-height:26px;margin:12px 0 0;font-weight:600}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;max-height:280px;overflow:auto;margin:10px 0 0}
+summary{cursor:pointer;min-height:32px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>xDrive Anahtarı</h1>
+<div class="warn" id="demoBar" hidden>DENEME MODU: araca bağlı değil, değerler uydurma.</div>
+<section class="card" aria-live="polite">
+  <div class="label">xDrive durumu</div>
+  <div id="state">Bağlı değil</div>
+  <div class="small" id="hint">Kontağı aç, adaptörü tak, sonra bağlan.</div>
+  <p id="msg"></p>
+</section>
+<section id="connectBox">
+  <button id="ble">Bluetooth ile bağlan</button>
+  <button id="serial" hidden>Bilgisayar: COM port ile bağlan</button>
+  <button id="demo">Araçsız deneme modu</button>
+</section>
+<section id="carBox" hidden>
+  <div class="card"><dl>
+    <dt>DSC tipi</dt><dd id="dsc">-</dd>
+    <dt>Transfer kutusu</dt><dd id="vtg">-</dd>
+    <dt>Hız</dt><dd id="speed">-</dd>
+    <dt>DSC hata sayısı</dt><dd id="dtc">-</dd>
+  </dl></div>
+  <button id="off" class="off" disabled>xDrive KAPAT</button>
+  <button id="on" class="on" disabled>xDrive AÇ</button>
+  <button id="read">Yeniden oku</button>
+  <button id="bye">Bağlantıyı kes</button>
+</section>
+<details class="card" style="margin-top:14px"><summary>Rapor</summary>
+  <button id="copy">Raporu kopyala</button><pre id="log"></pre>
+</details>
+<p class="small">Islakta, karda ve virajlı yolda xDrive açık kalsın. Kapatma kontak kapanana kadar geçerli olmalı; her çalıştırmada buradan kontrol et. Komut F10 üzerinde henüz doğrulanmadı.</p>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const SUPPORTED=['0F1620','0F1860','0F1BD0','0F2510','0F2850'];
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let link=null,busy=false,timer=null,car={};
+const lines=[];
+function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
+function msg(s){$('msg').textContent=s||''}
+
+/* ---- Adaptör bağlantıları: write(text), close(), onData ---- */
+const UUID16=[0xfff0,0xffe0,0x18f0].map(x=>'0000'+x.toString(16).padStart(4,'0')+'-0000-1000-8000-00805f9b34fb');
+const SERVICES=[...UUID16,'e7810a71-73ae-499d-8c15-faa9aef0c3f2','6e400001-b5a3-f393-e0a9-e50e24dcca9e'];
+async function openBle(){
+  const dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SERVICES});
+  log('Adaptör: '+(dev.name||'isimsiz'));
+  const gatt=await dev.gatt.connect();
+  const t={onData:null,onLost:null,close(){t.onLost=null;gatt.disconnect()}};
+  dev.addEventListener('gattserverdisconnected',()=>t.onLost&&t.onLost());
+  try{
+    let rx,tx;
+    for(const s of await gatt.getPrimaryServices()){
+      if(!SERVICES.includes(s.uuid))continue;
+      const cs=await s.getCharacteristics();
+      const n=cs.find(c=>c.properties.notify||c.properties.indicate);
+      const w=cs.find(c=>c!==n&&(c.properties.write||c.properties.writeWithoutResponse))||cs.find(c=>c.properties.write||c.properties.writeWithoutResponse);
+      if(n&&w){rx=n;tx=w;log('Servis '+s.uuid.slice(0,8));break}
+    }
+    if(!rx)throw Error('Bu adaptör tanınmadı. Bluetooth LE destekli ELM327 adaptörü gerekiyor.');
+    const dec=new TextDecoder();
+    rx.addEventListener('characteristicvaluechanged',e=>t.onData&&t.onData(dec.decode(e.target.value)));
+    await rx.startNotifications();
+    t.write=async s=>{const b=new TextEncoder().encode(s);
+      for(let i=0;i<b.length;i+=20){const p=b.slice(i,i+20);
+        if(tx.properties.writeWithoutResponse&&tx.writeValueWithoutResponse)await tx.writeValueWithoutResponse(p);
+        else if(tx.writeValueWithResponse)await tx.writeValueWithResponse(p);else await tx.writeValue(p)}};
+    return t;
+  }catch(e){t.close();throw e}
+}
+async function openSerial(){
+  const p=await navigator.serial.requestPort();
+  await p.open({baudRate:115200});
+  const rd=p.readable.getReader(),wr=p.writable.getWriter(),dec=new TextDecoder();
+  const t={onData:null,onLost:null,write:s=>wr.write(new TextEncoder().encode(s)),
+    async close(){t.onLost=null;try{await rd.cancel()}catch{}try{wr.releaseLock()}catch{}try{await p.close()}catch{}}};
+  (async()=>{try{for(;;){const r=await rd.read();if(r.done)break;t.onData&&t.onData(dec.decode(r.value))}}catch{}
+    try{rd.releaseLock()}catch{}t.onLost&&t.onLost()})();
+  return t;
+}
+/* Araçsız sınama. window.SIM ile hatalı durumlar denenebilir. */
+function openDemo(){
+  const S=Object.assign({id:'0F1860',lmv:1,speed:0,dtc:0,write:'ok'},window.SIM||{});window.SIM=S;
+  const t={onData:null,onLost:null,close(){}};
+  t.write=async s=>{const c=s.trim().replace(/ /g,'');let a='OK';(S.sent=S.sent||[]).push(c);
+    const L=S.lmv.toString(16).padStart(2,'0').toUpperCase();
+    if(c==='ATI'||c==='ATZ')a='ELM327 v2.2 (deneme)';
+    else if(c==='02010D')a=S.speed===null?'NO DATA':'7E803410D'+S.speed.toString(16).padStart(2,'0').toUpperCase()+'00000000';
+    else if(c==='290322F150')a=S.id?'629F10662F150'+S.id:'NO DATA';
+    else if(c==='190322F150')a='619F10662F1500F1480';
+    else if(c==='290322DBE1')a='629F10462DBE1'+L+'FFFF';
+    else if(c==='290319010C')a='629F10659010001'+'000'+S.dtc.toString(16).toUpperCase()+'FF';
+    else if(/^29042EDBE10[01]$/.test(c)){
+      if(S.write==='reject')a='629F1037F2E31FFFFFF';
+      else if(S.write==='silent')a='NO DATA';
+      else{if(S.write!=='fake')S.lmv=+c.slice(-1);a='629F1037F2E78FFFFFF\r629F1036EDBE1FFFFFF'}}
+    else if(!c.startsWith('AT'))a='NO DATA';
+    setTimeout(()=>t.onData&&t.onData(a+'\r\r>'),12)};
+  return t;
+}
+
+/* ---- ELM327: tek seferde tek komut, '>' gelene kadar bekle ---- */
+let buf='',waiter=null;
+function attach(t){buf='';t.onData=s=>{buf+=s.replace(/\0/g,'');if(buf.includes('>')&&waiter){const w=waiter;waiter=null;w(buf.slice(0,buf.indexOf('>')));buf=''}};
+  t.onLost=()=>{log('Bağlantı koptu');disconnect('Bağlantı koptu. Durum artık bilinmiyor.')}}
+async function elm(cmd,ms=4000){
+  if(!link)throw Error('Bağlantı yok');
+  const l=link;buf='';
+  let tm;const p=new Promise((ok,no)=>{waiter=ok;tm=setTimeout(()=>{waiter=null;const e=Error('Adaptör cevap vermiyor');e.dead=true;no(e)},ms)});
+  try{await l.write(cmd+'\r');const r=(await p).trim();log(cmd+' -> '+r.replace(/[\r\n]+/g,' | '));return r}
+  finally{clearTimeout(tm)}
+}
+async function must(cmd){const r=await elm(cmd);if(!/OK/.test(r))throw Error('Adaptör "'+cmd+'" komutunu desteklemiyor');}
+
+/* BMW D-CAN: 6F1 -> [hedef][uzunluk][veri], cevap 6xx -> F1 [uzunluk][veri].
+   Bütün istek ve cevaplar tek CAN çerçevesine sığar. */
+let target=null;
+async function aim(t){if(target===t)return;target=null;
+  if(t==='obd'){await must('ATSH7DF');await must('ATCRA7E8')}
+  else{await must('ATSH6F1');await must('ATCRA6'+t)}target=t}
+function parse(raw,head){
+  let out=null;
+  for(const l of raw.split(/[\r\n]+/)){const h=l.replace(/\s/g,'').toUpperCase();
+    if(!h.startsWith(head)||!/^[0-9A-F]+$/.test(h))continue;
+    const len=parseInt(h.substr(head.length,2),16),d=h.substr(head.length+2,len*2);
+    if(!(len>=1&&len<=7)||d.length!==len*2)continue;
+    if(/^7F..78$/.test(d))continue;
+    out=d}
+  return out}
+async function uds(ecu,hex){await aim(ecu);
+  return parse(await elm(ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex),'6'+ecu+'F1')}
+async function ident(ecu){const r=await uds(ecu,'22F150');return r&&/^62F150.{6}$/.test(r)?r.slice(6):null}
+async function readLmv(){const r=await uds('29','22DBE1');return r==='62DBE100'?0:r==='62DBE101'?1:null}
+async function readSpeed(){await aim('obd');const r=parse(await elm('02010D'),'7E8');return r&&/^410D..$/.test(r)?parseInt(r.slice(4),16):null}
+async function readDtc(){const r=await uds('29','19010C');return r&&/^5901.{8}$/.test(r)?parseInt(r.slice(8),16):null}
+
+async function init(){
+  target=null;
+  try{await elm('ATZ',6000)}catch{await elm('ATI')}
+  await sleep(300);
+  await must('ATE0');await must('ATL0');await must('ATS0');await must('ATH1');
+  await must('ATSP6');await elm('ATBI');await must('ATCAF0');await must('ATAT1');await must('ATST64');
+}
+function show(){
+  const ok=SUPPORTED.includes(car.dsc),known=car.lmv===0||car.lmv===1,still=car.speed===0;
+  $('state').textContent=car.lmv===1?'AÇIK (4 çeker)':car.lmv===0?'KAPALI (arkadan itiş)':'Bilinmiyor';
+  $('dsc').textContent=car.dsc?car.dsc+(ok?' (listede)':' (listede yok)'):'cevap yok';
+  $('vtg').textContent=car.vtg||'cevap yok';
+  $('speed').textContent=car.speed==null?'okunamadı':car.speed+' km/s';
+  $('dtc').textContent=car.dtc==null?'okunamadı':car.dtc;
+  $('off').disabled=busy||!(ok&&known&&still&&car.lmv===1);
+  $('on').disabled=busy||!(ok&&known&&still&&car.lmv===0);
+  $('read').disabled=$('bye').disabled=busy;
+  $('hint').textContent=!car.dsc?'DSC cevap vermedi. Kontak açık mı?':!ok?'Bu DSC tipi listede yok. Düğmeler kilitli, raporu gönder.':!known?'Bu DSC xDrive durumunu bildirmedi. Düğmeler kilitli.':car.speed==null?'Hız okunamadığı için düğmeler kilitli.':!still?'Düğmeler araç dururken açılır.':'Araç duruyor, hazır.';
+}
+async function readAll(){
+  car={};car.dsc=await ident('29');car.vtg=await ident('19');
+  car.lmv=SUPPORTED.includes(car.dsc)?await readLmv():null;
+  car.dtc=await readDtc();car.speed=await readSpeed();
+}
+async function run(fn,failText){
+  if(busy||!link)return;busy=true;show();
+  try{await fn()}catch(e){log('HATA '+e.message);car.lmv=null;car.speed=null;target=null;msg((failText||'')+e.message);if(e.dead){busy=false;return disconnect('Adaptör cevap vermiyor. Durum bilinmiyor, yeniden bağlan.')}}
+  busy=false;if(link)show();
+}
+async function set(want){
+  msg('Gönderiliyor...');
+  const id=await ident('29');
+  if(!id||id!==car.dsc||!SUPPORTED.includes(id)){car.lmv=null;return msg('DSC doğrulanamadı, komut gönderilmedi.')}
+  const before=await readDtc();
+  car.speed=await readSpeed();
+  if(car.speed!==0)return msg('Araç duruyor görünmüyor, komut gönderilmedi.');
+  car.lmv=null;
+  const r=await uds('29','2EDBE10'+want);
+  await sleep(300);
+  car.lmv=await readLmv();
+  await sleep(1500);
+  car.dtc=await readDtc();
+  log('SONUÇ istenen='+want+' cevap='+r+' okunan='+car.lmv+' hata '+before+' -> '+car.dtc);
+  if(car.lmv===want)msg((want?'xDrive açıldı.':'xDrive kapandı.')+(before!=null&&car.dtc>before?' DSC yeni hata kaydetti, rapora bak.':''));
+  else if(car.lmv===null)msg('Sonuç okunamadı. Kontağı kapatıp aç, sonra yeniden oku.');
+  else msg(r&&r.startsWith('7F')?'Araç komutu reddetti (kod '+r.slice(4)+'). Durum değişmedi.':'Komut tutmadı, durum değişmedi.');
+}
+async function poll(){
+  if(!link||busy||document.hidden||!SUPPORTED.includes(car.dsc))return;
+  await run(async()=>{car.speed=await readSpeed();if(car.speed!==0)return;const l=await readLmv();if(l!==car.lmv&&car.lmv!=null)msg(l===1?'xDrive yeniden açık.':'Durum değişti, kontrol et.');car.lmv=l});
+}
+async function connect(open,demo){
+  if(link||busy)return;msg('Bağlanıyor...');
+  document.querySelectorAll('#connectBox button').forEach(b=>b.disabled=true);
+  try{
+    link=await open();attach(link);$('demoBar').hidden=!demo;log(demo?'=== DENEME MODU ===':'=== ARAÇ ===');
+    busy=true;await init();await readAll();busy=false;
+    $('connectBox').hidden=true;$('carBox').hidden=false;msg('');show();
+    timer=setInterval(poll,4000);
+  }catch(e){busy=false;log('HATA '+e.message);const no=e.name==='NotFoundError';disconnect(no?'Adaptör seçilmedi.':e.message)}
+  document.querySelectorAll('#connectBox button').forEach(b=>b.disabled=false);
+}
+function disconnect(text){
+  clearInterval(timer);const l=link;link=null;waiter=null;car={};target=null;
+  if(l)try{l.close()}catch{}
+  $('connectBox').hidden=false;$('carBox').hidden=true;$('demoBar').hidden=true;
+  $('state').textContent='Bağlı değil';$('hint').textContent='Kontağı aç, adaptörü tak, sonra bağlan.';msg(text);
+}
+$('ble').onclick=()=>connect(openBle);$('serial').onclick=()=>connect(openSerial);$('demo').onclick=()=>connect(async()=>openDemo(),true);
+$('off').onclick=()=>run(()=>set(0));$('on').onclick=()=>run(()=>set(1));
+$('read').onclick=()=>run(async()=>{msg('Okunuyor...');await readAll();msg('')});
+$('bye').onclick=()=>disconnect('');
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(lines.join('\n'));$('copy').textContent='Kopyalandı'}
+  catch{const r=document.createRange();r.selectNodeContents($('log'));const s=getSelection();s.removeAllRanges();s.addRange(r);$('copy').textContent='Seçildi, elle kopyala'}};
+if('serial'in navigator&&!/Android/i.test(navigator.userAgent))$('serial').hidden=false;
+if(!navigator.bluetooth){$('ble').disabled=true;msg('Bu tarayıcı Bluetooth desteklemiyor. Android: Chrome. iPhone: Bluefy.')}
+</script>
+</body>
+</html>
