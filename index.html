@@ -69,7 +69,7 @@ const DENENMEMIS=['0F1060'];
 const SUPPORTED=['0F1060','0F1620','0F1860','0F1BD0','0F2510','0F2850'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let link=null,busy=false,timer=null,car={};
-const lines=['Sürüm 7'];
+const lines=['Sürüm 8'];
 function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
 function msg(s){$('msg').textContent=s||''}
 
@@ -240,7 +240,7 @@ function why(){
   if(!car.rpm)return"Motor kapalı. Kapatmak için araç P'de dururken motoru çalıştır.";
   if(car.clutch!=='20')return'Transfer kutusu hazır görünmüyor, KAPAT kilitli. Raporu gönder.';
   return''}
-let armed=0,quiet=false;
+let quiet=false;
 function show(){
   const lock=busy&&!quiet;
   const w=why(),off=car.lmv===0,open=OPEN.includes(car.clutch);
@@ -252,8 +252,6 @@ function show(){
   $('speed').textContent=car.speed==null?'okunamadı':car.speed+' km/s';
   $('dtc').textContent=car.dtc?car.dtc.length:'okunamadı';
   $('off').disabled=lock||!!w||car.lmv!==1;$('on').disabled=lock||!!w||!off;
-  if($('off').disabled)armed=0;
-  $('off').textContent=armed?"P'de ve el freni çekili mi? Tekrar bas":'xDrive KAPAT';
   $('read').disabled=$('bye').disabled=lock;
   $('hint').textContent=w||(off&&!open?'DSC kapalı diyor ama kavrama açık görünmüyor.':'Araç duruyor, hazır.');
 }
@@ -276,13 +274,15 @@ async function set(want){
   msg('Gönderiliyor...');
   const id=await ident('29');
   if(!id||id!==car.dsc||!SUPPORTED.includes(id)){car.lmv=null;return msg('DSC doğrulanamadı, komut gönderilmedi.')}
-  const before=await readDtc();await readState();car.rpm=await readRpm();car.speed=await readSpeed();
+  const before=car.dtc;await readState();car.rpm=await readRpm();car.speed=await readSpeed();
   const w=why();if(w||car.lmv===want)log('Komut GÖNDERİLMEDİ: '+(w||'zaten istenen durumda'));
   if(w||car.lmv===want)return msg(w?'Komut gönderilmedi. '+w:'Zaten istenen durumda.');
   car.lmv=null;
   const r=await uds('29','2EDBE10'+want),end=Date.now()+8000;
   if(!(r&&r.startsWith('7F')))do{await sleep(300);await readState()}while(Date.now()<end&&!(car.lmv===want&&(want?car.clutch==='20':OPEN.includes(car.clutch))));
   else await readState();
+  if(car.lmv===want)msg((want?'xDrive açıldı.':OPEN.includes(car.clutch)?'xDrive kapandı.':'DSC kabul etti, kavrama bekleniyor.')+' Hatalar okunuyor...');
+  $('state').textContent=car.lmv===1?'AÇIK (4 çeker)':car.lmv===0?(OPEN.includes(car.clutch)?'KAPALI (arkadan itiş)':'KAPALI komutu verili'):'Bilinmiyor';
   await sleep(1000);
   car.dtc=await readDtc();
   const fresh=car.dtc?car.dtc.filter(x=>!(before||[]).includes(x)):[];
@@ -294,7 +294,7 @@ async function set(want){
   else msg((OPEN.includes(car.clutch)?'xDrive kapandı.':'DSC komutu kabul etti ama kavrama açılmış görünmüyor. Raporu gönder.')+tail);
 }
 async function poll(){
-  if(!link||busy||armed||document.hidden||!SUPPORTED.includes(car.dsc))return;
+  if(!link||busy||document.hidden||!SUPPORTED.includes(car.dsc))return;
   await run(async()=>{car.speed=await readSpeed();if(car.speed!==0)return;const l=car.lmv;await readState();car.rpm=await readRpm();if(l!=null&&car.lmv!==l)msg(car.lmv===1?'xDrive yeniden açık.':'Durum değişti, kontrol et.')},'',true);
 }
 async function connect(open,demo){
@@ -315,7 +315,7 @@ function disconnect(text){
   $('state').textContent='Bağlı değil';$('hint').textContent='Aracı P konumuna al, motoru çalıştır, sonra bağlan.';msg(text);
 }
 $('ble').onclick=()=>connect(openBle);$('serial').onclick=()=>connect(openSerial);$('demo').onclick=()=>connect(async()=>openDemo(),true);
-$('off').onclick=()=>{if(!armed){const a=armed=Date.now();show();setTimeout(()=>{if(armed===a){armed=0;if(link)show()}},7000);return}armed=0;run(()=>set(0))};$('on').onclick=()=>run(()=>set(1));
+$('off').onclick=()=>run(()=>set(0));$('on').onclick=()=>run(()=>set(1));
 $('read').onclick=()=>run(async()=>{msg('Okunuyor...');await readAll();msg('')});
 $('bye').onclick=()=>disconnect('');
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(lines.join('\n'));$('copy').textContent='Kopyalandı'}
