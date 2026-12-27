@@ -69,7 +69,7 @@ const DENENMEMIS=['0F1060'];
 const SUPPORTED=['0F1060','0F1620','0F1860','0F1BD0','0F2510','0F2850'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let link=null,busy=false,timer=null,car={};
-const lines=['Sürüm 6'];
+const lines=['Sürüm 7'];
 function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
 function msg(s){$('msg').textContent=s||''}
 
@@ -140,7 +140,7 @@ async function openSerial(){
 function openDemo(){
   const S=Object.assign({id:'0F1060',lmv:1,speed:0,dtc:0,write:'ok'},window.SIM||{});window.SIM=S;
   const t={onData:null,onLost:null,close(){}};
-  t.write=async s=>{let c=s.trim().replace(/ /g,'');if(S.pad&&/^(29|19)/.test(c)&&c.length===16)c=c.slice(0,4+2*parseInt(c.substr(2,2),16));let a=S.nocra&&/^ATCRA/.test(s)?'?':'OK';(S.sent=S.sent||[]).push(c);
+  t.write=async s=>{let c=s.trim().replace(/ /g,''),cnt=0;if(/^(29|19)[0-9A-F]+$/.test(c)&&c.length%2){cnt=1;c=c.slice(0,-1);s=c}if(S.pad&&/^(29|19)/.test(c)&&c.length===16)c=c.slice(0,4+2*parseInt(c.substr(2,2),16));let a=S.nocra&&/^ATCRA/.test(s)?'?':'OK';(S.sent=S.sent||[]).push(c);
     if(S.pad&&/^(29|19)/.test(s)){if(s.trim().length!==16)return setTimeout(()=>t.onData('NO DATA\r\r>'),12)}
     const L=S.lmv.toString(16).padStart(2,'0').toUpperCase();
     const Q=S.q||(S.rpm===0?'60':S.lmv?'20':'28'),rp=S.rpm===undefined?700:S.rpm;
@@ -157,6 +157,7 @@ function openDemo(){
     else if(c==='1903224002')a=ans('19','62400209C4'+Q+'0F');
     else if(c==='290322DBE1'&&!(S.busy&&Date.now()<S.until))a=S.nolmv?'629F1037F2231':'629F10462DBE1'+L;
     else if(S.busy&&c.startsWith('29')&&Date.now()<S.until)a='NO DATA';
+    else if(c==='290319020C'&&S.car){S.n=(S.n||0)+1;const D=S.lmv?'59024D':'59024D4806842F';if(S.n%2){a='629F1037F1978';S.until=Date.now()+1200}else{a='629F1037F1978\r'+ans('29',D);if(!cnt)S.rest=''}}
     else if(c==='290319020C'&&S.busy){a='629F1037F1978';S.until=Date.now()+1200}
     else if(c==='290319020C')a=ans('29',dt);
     else if(c==='190319020C')a='619F10359020C';
@@ -207,7 +208,7 @@ async function uds(ecu,hex){await aim(ecu);const head='6'+ecu+'F1',fit=q=>pad?q.
     if(wr){slow=true;await elm('ATAT0');await elm('ATSTFF')}
     raw=await elm(q);p=parse(raw,head);
     /* 7F..78: beyin "bekle" dedi. Okuma bir kez uzun beklemeyle yinelenir, yazma ASLA yinelenmez. */
-    if(!wr&&!p.out&&!p.more&&/F1037F..78/.test(raw.replace(/\s/g,''))){await sleep(1500);slow=true;await elm('ATAT0');await elm('ATSTFF');raw=await elm(q);p=parse(raw,head)}
+    if(!wr&&!p.out&&!p.more&&/F1037F..78/.test(raw.replace(/\s/g,''))){await sleep(1500);slow=true;await elm('ATAT0');await elm('ATSTFF');raw=await elm(q+'2');if(/\?/.test(raw))raw=await elm(q);p=parse(raw,head)}
   if(p.more){raw+='\r'+await elm(fit(ecu+'300000'));p=parse(raw,head)}
     if(!p.out&&slow&&!wr)await sleep(1500);
   }finally{if(slow&&link){await elm('ATAT1');await elm('ATST64')}}
@@ -284,9 +285,9 @@ async function set(want){
   else await readState();
   await sleep(1000);
   car.dtc=await readDtc();
-  const fresh=before&&car.dtc?car.dtc.filter(x=>!before.includes(x)):[];
-  log('SONUÇ istenen='+want+' cevap='+r+' lmv='+car.lmv+' kavrama='+car.clutch+' yeni/değişen hata: '+(fresh.join(' ')||'yok'));
-  const tail=fresh.length?' DSC hata kaydı değişti, raporu gönder.':'';
+  const fresh=car.dtc?car.dtc.filter(x=>!(before||[]).includes(x)):[];
+  log('SONUÇ istenen='+want+' cevap='+r+' lmv='+car.lmv+' kavrama='+car.clutch+' yeni/değişen hata: '+(car.dtc?fresh.join(' ')||'yok':'OKUNAMADI')+(before?'':' (önceki liste okunamadı)'));
+  const tail=!car.dtc?' DSC hataları okunamadı.':fresh.length?" Araç bunu DSC'ye hata olarak kaydetti.":'';
   if(car.lmv===null)msg('Sonuç okunamadı. Motoru durdur, kontağı kapatıp aç, yeniden oku.');
   else if(car.lmv!==want)msg(r&&r.startsWith('7F')?'Araç komutu reddetti (kod '+r.slice(4)+'). Durum değişmedi.':'Komut tutmadı, durum değişmedi.');
   else if(want)msg('xDrive açıldı.'+tail);
