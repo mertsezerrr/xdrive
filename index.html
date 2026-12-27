@@ -35,7 +35,7 @@ summary{cursor:pointer;min-height:32px}
 <section class="card" aria-live="polite">
   <div class="label">xDrive durumu</div>
   <div id="state">Bağlı değil</div>
-  <div class="small" id="hint">Kontağı aç, adaptörü tak, sonra bağlan.</div>
+  <div class="small" id="hint">Aracı P konumuna al, motoru çalıştır, sonra bağlan.</div>
   <p id="msg"></p>
 </section>
 <section id="connectBox">
@@ -47,6 +47,8 @@ summary{cursor:pointer;min-height:32px}
   <div class="card"><dl>
     <dt>DSC tipi</dt><dd id="dsc">-</dd>
     <dt>Transfer kutusu</dt><dd id="vtg">-</dd>
+    <dt>Kavrama</dt><dd id="clutch">-</dd>
+    <dt>Motor devri</dt><dd id="rpm">-</dd>
     <dt>Hız</dt><dd id="speed">-</dd>
     <dt>DSC hata sayısı</dt><dd id="dtc">-</dd>
   </dl></div>
@@ -58,15 +60,16 @@ summary{cursor:pointer;min-height:32px}
 <details class="card" style="margin-top:14px"><summary>Rapor</summary>
   <button id="copy">Raporu kopyala</button><pre id="log"></pre>
 </details>
-<p class="small">Islakta, karda ve virajlı yolda xDrive açık kalsın. Kapatma kontak kapanana kadar geçerli olmalı; her çalıştırmada buradan kontrol et. Komut F10 üzerinde henüz doğrulanmadı.</p>
+<p class="small">Islakta, karda ve virajlı yolda xDrive açık kalsın. Kapatma kontak kapanana kadar geçerli olmalı; her çalıştırmada buradan kontrol et. Komut başka F serisi araçlarda çalıştı, DSC 0F1060 tipinde henüz denenmedi.</p>
 </main>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
-const SUPPORTED=['0F1620','0F1860','0F1BD0','0F2510','0F2850'];
+const DENENMEMIS=['0F1060'];
+const SUPPORTED=['0F1060','0F1620','0F1860','0F1BD0','0F2510','0F2850'];
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let link=null,busy=false,timer=null,car={};
-const lines=['Sürüm 3'];
+const lines=['Sürüm 4'];
 function log(s){lines.push(new Date().toLocaleTimeString('tr-TR')+' '+s);if(lines.length>600)lines.splice(0,200);$('log').textContent=lines.join('\n')}
 function msg(s){$('msg').textContent=s||''}
 
@@ -135,17 +138,26 @@ async function openSerial(){
 }
 /* Araçsız sınama. window.SIM ile hatalı durumlar denenebilir. */
 function openDemo(){
-  const S=Object.assign({id:'0F1860',lmv:1,speed:0,dtc:0,write:'ok'},window.SIM||{});window.SIM=S;
+  const S=Object.assign({id:'0F1060',lmv:1,speed:0,dtc:0,write:'ok'},window.SIM||{});window.SIM=S;
   const t={onData:null,onLost:null,close(){}};
   t.write=async s=>{let c=s.trim().replace(/ /g,'');if(S.pad&&/^(29|19)/.test(c)&&c.length===16)c=c.slice(0,4+2*parseInt(c.substr(2,2),16));let a=S.nocra&&/^ATCRA/.test(s)?'?':'OK';(S.sent=S.sent||[]).push(c);
     if(S.pad&&/^(29|19)/.test(s)){if(s.trim().length!==16)return setTimeout(()=>t.onData('NO DATA\r\r>'),12)}
     const L=S.lmv.toString(16).padStart(2,'0').toUpperCase();
+    const Q=S.q||(S.rpm===0?'60':S.lmv?'20':'28'),rp=S.rpm===undefined?700:S.rpm;
+    const multi=(e,h)=>{const n=(h.length/2).toString(16).toUpperCase().padStart(3,'0'),H='6'+e+'F1',L=[H+'1'+n+h.slice(0,10)];let k=1;for(let i=10;i<h.length;i+=12)L.push(H+'2'+(k++&15).toString(16).toUpperCase()+h.slice(i,i+12).padEnd(12,'F'));
+      if(!S.nofc)return L.join('\r');S.rest=L.slice(1).join('\r');return L[0]};
+    const dt=S.dtc?'59020C'+'48097D2F'.repeat(S.dtc):'59020C',ans=(e,h)=>h.length<=12?'6'+e+'F10'+h.length/2+h:multi(e,h);
     if(c==='ATI'||c==='ATZ')a='ELM327 v2.2 (deneme)';
+    else if(S.nofc&&/^ATFC/.test(c))a='?';
+    else if(/^(29|19)300000/.test(c)){a=S.rest||'NO DATA';S.rest=''}
     else if(c==='02010D')a=S.speed===null?'NO DATA':'7E803410D'+S.speed.toString(16).padStart(2,'0').toUpperCase()+'00000000';
-    else if(c==='290322F150')a=S.id?'629F10662F150'+S.id:'NO DATA';
+    else if(c==='02010C')a='7E804410C'+(rp*4).toString(16).toUpperCase().padStart(4,'0')+'000000';
+    else if(c==='290322F150')a=S.id?'629F1037F2278\r629F10662F150'+S.id:'NO DATA';
     else if(c==='190322F150')a='619F10662F1500F1480';
-    else if(c==='290322DBE1')a='629F10462DBE1'+L+'FFFF';
-    else if(c==='290319010C')a='629F10659010001'+'000'+S.dtc.toString(16).toUpperCase()+'FF';
+    else if(c==='1903224002')a=ans('19','62400209C4'+Q+'0F');
+    else if(c==='290322DBE1')a=S.nolmv?'629F1037F2231':'629F10462DBE1'+L;
+    else if(c==='290319020C')a=ans('29',dt);
+    else if(c==='190319020C')a='619F10359020C';
     else if(/^29042EDBE10[01]$/.test(c)){
       if(S.write==='reject')a='629F1037F2E31FFFFFF';
       else if(S.write==='silent')a='NO DATA';
@@ -173,24 +185,30 @@ async function must(cmd){const r=await elm(cmd);if(!/OK/.test(r))throw Error('Ad
 let target=null,pad=false;
 async function only(id){if(/OK/.test(await elm('ATCRA'+id)))return;await must('ATCF'+id);await must('ATCM7FF')}
 async function aim(t){if(target===t)return;target=null;
-  if(t==='obd'){await must('ATSH7DF');await only('7E8')}
-  else{await must('ATSH6F1');await only('6'+t)}target=t}
+  if(t==='obd'){await elm('ATFCSM0');await must('ATSH7DF');await only('7E8')}
+  else{await must('ATSH6F1');await only('6'+t);await elm('ATFCSH6F1');await elm('ATFCSD'+t+'300000');await elm('ATFCSM1')}target=t}
+function frames(raw,head){return raw.split(/[\r\n]+/).map(l=>l.replace(/\s/g,'').toUpperCase()).filter(h=>h.startsWith(head)&&/^[0-9A-F]+$/.test(h)).map(h=>h.slice(head.length))}
+/* Tek ve çok parçalı cevaplar. more: ilk parça geldi, devamı bekleniyor. */
 function parse(raw,head){
-  let out=null;
-  for(const l of raw.split(/[\r\n]+/)){const h=l.replace(/\s/g,'').toUpperCase();
-    if(!h.startsWith(head)||!/^[0-9A-F]+$/.test(h))continue;
-    const len=parseInt(h.substr(head.length,2),16),d=h.substr(head.length+2,len*2);
-    if(!(len>=1&&len<=7)||d.length!==len*2)continue;
-    if(/^7F..78$/.test(d))continue;
-    out=d}
-  return out}
-async function uds(ecu,hex){await aim(ecu);
-  let q=ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex;if(pad)q=q.padEnd(16,'0');
-  return parse(await elm(q),'6'+ecu+'F1')}
+  let out=null,len=0,d='',seq=0,more=false;
+  for(const f of frames(raw,head)){
+    const t=f[0];
+    if(t==='0'){const n=parseInt(f[1],16),x=f.substr(2,n*2);if(!n||x.length!==n*2||/^7F..78$/.test(x))continue;out=x;more=false}
+    else if(t==='1'){len=parseInt(f.substr(1,3),16);d=f.slice(4);seq=1;more=true}
+    else if(t==='2'&&more){if(parseInt(f[1],16)!==(seq&15)){more=false;d='';continue}seq++;d+=f.slice(2);if(d.length>=len*2){out=d.slice(0,len*2);more=false}}
+  }
+  return{out,more}}
+async function uds(ecu,hex){await aim(ecu);const head='6'+ecu+'F1',fit=q=>pad?q.padEnd(16,'0'):q;
+  let raw=await elm(fit(ecu+(hex.length/2).toString(16).padStart(2,'0').toUpperCase()+hex)),p=parse(raw,head);
+  if(p.more){raw+='\r'+await elm(fit(ecu+'300000'));p=parse(raw,head)}
+  return p.out}
 async function ident(ecu){const r=await uds(ecu,'22F150');return r&&/^62F150.{6}$/.test(r)?r.slice(6):null}
 async function readLmv(){const r=await uds('29','22DBE1');return r==='62DBE100'?0:r==='62DBE101'?1:null}
-async function readSpeed(){await aim('obd');const r=parse(await elm('02010D'),'7E8');return r&&/^410D..$/.test(r)?parseInt(r.slice(4),16):null}
-async function readDtc(){const r=await uds('29','19010C');return r&&/^5901.{8}$/.test(r)?parseInt(r.slice(8),16):null}
+async function readClutch(){const r=await uds('19','224002');return r&&/^624002.{8}$/.test(r)?r.slice(10,12):null}
+async function readRpm(){await aim('obd');const r=parse(await elm('02010C'),'7E8').out;return r&&/^410C.{4}$/.test(r)&&r!=='410CFFFF'?parseInt(r.slice(4),16)/4:null}
+async function readSpeed(){await aim('obd');const r=parse(await elm('02010D'),'7E8').out;return r&&/^410D..$/.test(r)?parseInt(r.slice(4),16):null}
+async function readDtc(ecu='29'){const r=await uds(ecu,'19020C');if(!r||!r.startsWith('5902')||(r.length-6)%8)return null;return(r.slice(6).match(/.{8}/g)||[]).map(x=>x.slice(0,6)+'/'+x.slice(6))}
+const OPEN=['28','70','E8'];
 
 async function init(){
   target=null;
@@ -199,24 +217,42 @@ async function init(){
   await must('ATE0');await elm('ATL0');await elm('ATS0');await must('ATH1');
   await must('ATSP6');await elm('ATBI');await must('ATCAF0');await elm('ATAT1');await elm('ATST64');
 }
+const CL={'20':'güç dağıtıyor','28':'açık (boşta)','70':'açık (boşta)','E8':'açık (boşta)','60':'yedek mod (motor kapalı olabilir)','E0':'beklemede'};
+function why(){
+  if(!car.dsc)return'DSC cevap vermedi. Kontak açık mı?';
+  if(!SUPPORTED.includes(car.dsc))return'Bu DSC tipi listede yok. Düğmeler kilitli, raporu gönder.';
+  if(car.lmv!==0&&car.lmv!==1)return'Bu DSC xDrive durumunu bildirmedi. Düğmeler kilitli, raporu gönder.';
+  if(car.speed==null)return'Hız okunamadığı için düğmeler kilitli.';
+  if(car.speed!==0)return'Düğmeler araç dururken açılır.';
+  if(car.lmv===0)return'';
+  if(car.rpm==null)return'Motor devri okunamadı, düğmeler kilitli.';
+  if(!car.rpm)return"Motor kapalı. Kapatmak için araç P'de dururken motoru çalıştır.";
+  if(car.clutch!=='20')return'Transfer kutusu hazır görünmüyor, KAPAT kilitli. Raporu gönder.';
+  return''}
+let armed=0;
 function show(){
-  const ok=SUPPORTED.includes(car.dsc),known=car.lmv===0||car.lmv===1,still=car.speed===0;
-  $('state').textContent=car.lmv===1?'AÇIK (4 çeker)':car.lmv===0?'KAPALI (arkadan itiş)':'Bilinmiyor';
-  $('dsc').textContent=car.dsc?car.dsc+(ok?' (listede)':' (listede yok)'):'cevap yok';
+  const w=why(),off=car.lmv===0,open=OPEN.includes(car.clutch);
+  $('state').textContent=car.lmv===1?'AÇIK (4 çeker)':off&&open?'KAPALI (arkadan itiş)':off?'KAPALI komutu verili':'Bilinmiyor';
+  $('dsc').textContent=car.dsc?car.dsc+(DENENMEMIS.includes(car.dsc)?' (ilk deneme)':SUPPORTED.includes(car.dsc)?' (listede)':' (listede yok)'):'cevap yok';
   $('vtg').textContent=car.vtg||'cevap yok';
+  $('clutch').textContent=car.clutch?(CL[car.clutch]||'kod')+' ('+car.clutch+')':'okunamadı';
+  $('rpm').textContent=car.rpm==null?'okunamadı':Math.round(car.rpm);
   $('speed').textContent=car.speed==null?'okunamadı':car.speed+' km/s';
-  $('dtc').textContent=car.dtc==null?'okunamadı':car.dtc;
-  $('off').disabled=busy||!(ok&&known&&still&&car.lmv===1);
-  $('on').disabled=busy||!(ok&&known&&still&&car.lmv===0);
+  $('dtc').textContent=car.dtc?car.dtc.length:'okunamadı';
+  $('off').disabled=busy||!!w||car.lmv!==1;$('on').disabled=busy||!!w||!off;
+  if($('off').disabled)armed=0;
+  $('off').textContent=armed?"P'de ve el freni çekili mi? Tekrar bas":'xDrive KAPAT';
   $('read').disabled=$('bye').disabled=busy;
-  $('hint').textContent=!car.dsc?'DSC cevap vermedi. Kontak açık mı?':!ok?'Bu DSC tipi listede yok. Düğmeler kilitli, raporu gönder.':!known?'Bu DSC xDrive durumunu bildirmedi. Düğmeler kilitli.':car.speed==null?'Hız okunamadığı için düğmeler kilitli.':!still?'Düğmeler araç dururken açılır.':'Araç duruyor, hazır.';
+  $('hint').textContent=w||(off&&!open?'DSC kapalı diyor ama kavrama açık görünmüyor.':'Araç duruyor, hazır.');
 }
+async function readState(){car.lmv=SUPPORTED.includes(car.dsc)?await readLmv():null;car.clutch=await readClutch()}
 async function readAll(){
   car={};car.dsc=await ident('29');
   if(!car.dsc){pad=!pad;car.dsc=await ident('29');if(!car.dsc)pad=false}
-  car.vtg=await ident('19');
-  car.lmv=SUPPORTED.includes(car.dsc)?await readLmv():null;
-  car.dtc=await readDtc();car.speed=await readSpeed();
+  car.vtg=await ident('19');await readState();
+  car.dtc=await readDtc();const v=await readDtc('19');log('DSC hataları: '+(car.dtc?car.dtc.join(' ')||'yok':'okunamadı')+' | Transfer kutusu hataları: '+(v?v.join(' ')||'yok':'okunamadı'));
+  car.rpm=await readRpm();car.speed=await readSpeed();
+  log('ÖZET dsc='+car.dsc+' lmv='+car.lmv+' kavrama='+car.clutch+' devir='+car.rpm+' hız='+car.speed);
 }
 async function run(fn,failText){
   if(busy||!link)return;busy=true;show();
@@ -227,23 +263,25 @@ async function set(want){
   msg('Gönderiliyor...');
   const id=await ident('29');
   if(!id||id!==car.dsc||!SUPPORTED.includes(id)){car.lmv=null;return msg('DSC doğrulanamadı, komut gönderilmedi.')}
-  const before=await readDtc();
-  car.speed=await readSpeed();
-  if(car.speed!==0)return msg('Araç duruyor görünmüyor, komut gönderilmedi.');
+  const before=await readDtc();await readState();car.rpm=await readRpm();car.speed=await readSpeed();
+  const w=why();if(w||car.lmv===want)return msg(w?'Komut gönderilmedi. '+w:'Zaten istenen durumda.');
   car.lmv=null;
-  const r=await uds('29','2EDBE10'+want);
-  await sleep(300);
-  car.lmv=await readLmv();
-  await sleep(1500);
+  const r=await uds('29','2EDBE10'+want),end=Date.now()+5000;
+  if(!(r&&r.startsWith('7F')))do{await sleep(300);await readState()}while(Date.now()<end&&!(car.lmv===want&&(want?car.clutch==='20':OPEN.includes(car.clutch))));
+  else await readState();
+  await sleep(1000);
   car.dtc=await readDtc();
-  log('SONUÇ istenen='+want+' cevap='+r+' okunan='+car.lmv+' hata '+before+' -> '+car.dtc);
-  if(car.lmv===want)msg((want?'xDrive açıldı.':'xDrive kapandı.')+(before!=null&&car.dtc>before?' DSC yeni hata kaydetti, rapora bak.':''));
-  else if(car.lmv===null)msg('Sonuç okunamadı. Kontağı kapatıp aç, sonra yeniden oku.');
-  else msg(r&&r.startsWith('7F')?'Araç komutu reddetti (kod '+r.slice(4)+'). Durum değişmedi.':'Komut tutmadı, durum değişmedi.');
+  const fresh=before&&car.dtc?car.dtc.filter(x=>!before.includes(x)):[];
+  log('SONUÇ istenen='+want+' cevap='+r+' lmv='+car.lmv+' kavrama='+car.clutch+' yeni/değişen hata: '+(fresh.join(' ')||'yok'));
+  const tail=fresh.length?' DSC hata kaydı değişti, raporu gönder.':'';
+  if(car.lmv===null)msg('Sonuç okunamadı. Motoru durdur, kontağı kapatıp aç, yeniden oku.');
+  else if(car.lmv!==want)msg(r&&r.startsWith('7F')?'Araç komutu reddetti (kod '+r.slice(4)+'). Durum değişmedi.':'Komut tutmadı, durum değişmedi.');
+  else if(want)msg('xDrive açıldı.'+tail);
+  else msg((OPEN.includes(car.clutch)?'xDrive kapandı.':'DSC komutu kabul etti ama kavrama açılmış görünmüyor. Raporu gönder.')+tail);
 }
 async function poll(){
-  if(!link||busy||document.hidden||!SUPPORTED.includes(car.dsc))return;
-  await run(async()=>{car.speed=await readSpeed();if(car.speed!==0)return;const l=await readLmv();if(l!==car.lmv&&car.lmv!=null)msg(l===1?'xDrive yeniden açık.':'Durum değişti, kontrol et.');car.lmv=l});
+  if(!link||busy||armed||document.hidden||!SUPPORTED.includes(car.dsc))return;
+  await run(async()=>{car.speed=await readSpeed();if(car.speed!==0)return;const l=car.lmv;await readState();car.rpm=await readRpm();if(l!=null&&car.lmv!==l)msg(car.lmv===1?'xDrive yeniden açık.':'Durum değişti, kontrol et.')});
 }
 async function connect(open,demo){
   if(link||busy)return;msg('Bağlanıyor...');
@@ -260,10 +298,10 @@ function disconnect(text){
   clearInterval(timer);const l=link;link=null;waiter=null;car={};target=null;
   if(l)try{l.close()}catch{}
   $('connectBox').hidden=false;$('carBox').hidden=true;$('demoBar').hidden=true;
-  $('state').textContent='Bağlı değil';$('hint').textContent='Kontağı aç, adaptörü tak, sonra bağlan.';msg(text);
+  $('state').textContent='Bağlı değil';$('hint').textContent='Aracı P konumuna al, motoru çalıştır, sonra bağlan.';msg(text);
 }
 $('ble').onclick=()=>connect(openBle);$('serial').onclick=()=>connect(openSerial);$('demo').onclick=()=>connect(async()=>openDemo(),true);
-$('off').onclick=()=>run(()=>set(0));$('on').onclick=()=>run(()=>set(1));
+$('off').onclick=()=>{if(!armed){const a=armed=Date.now();show();setTimeout(()=>{if(armed===a){armed=0;if(link)show()}},7000);return}armed=0;run(()=>set(0))};$('on').onclick=()=>run(()=>set(1));
 $('read').onclick=()=>run(async()=>{msg('Okunuyor...');await readAll();msg('')});
 $('bye').onclick=()=>disconnect('');
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText(lines.join('\n'));$('copy').textContent='Kopyalandı'}
